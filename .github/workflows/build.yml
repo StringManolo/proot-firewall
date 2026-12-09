@@ -90,7 +90,7 @@ jobs:
           export CPPFLAGS="-DARG_MAX=131072 -I$TALLOC_INC"
           export LDFLAGS="-static -L$TALLOC_LIB"
 
-          make -C src -j"$(nproc)" V=1 proot loader/loader
+          make -k -C src -j"$(nproc)" V=1 proot loader/loader
           ${{ matrix.binutils }}-strip src/proot src/loader/loader
           mkdir -p out
           cp src/proot out/proot-${{ matrix.arch }}
