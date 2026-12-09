@@ -37,11 +37,22 @@ jobs:
         run: |
           set -e
           python3 - <<'PY'
-          import hashlib, lzma, os, subprocess, urllib.request
+          import gzip, hashlib, lzma, os, subprocess, sys, urllib.request
           R = "https://packages.termux.dev/apt/termux-main"
           A = os.environ["TERMUX_ARCH"]
-          idx = lzma.decompress(urllib.request.urlopen(f"{R}/dists/stable/main/binary-{A}/Packages.xz").read()).decode()
-          blk = next(b for b in idx.split("\n\n") if b.startswith("Package: libtalloc-static\n"))
+          base = f"{R}/dists/stable/main/binary-{A}/Packages"
+          idx = None
+          for ext, dec in ((".xz", lzma.decompress), (".gz", gzip.decompress), ("", lambda b: b)):
+              try:
+                  idx = dec(urllib.request.urlopen(base + ext, timeout=120).read()).decode()
+                  break
+              except Exception as e:
+                  print(f"index{ext} failed: {e}")
+          if idx is None:
+              sys.exit("cannot fetch the Termux Packages index")
+          blk = next((b for b in idx.split("\n\n") if b.lstrip().startswith("Package: libtalloc-static\n")), None)
+          if blk is None:
+              sys.exit("libtalloc-static is not in the Termux index; check the exact package name")
           f = dict(l.split(": ", 1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
           d = urllib.request.urlopen(f"{R}/{f['Filename']}").read()
           assert hashlib.sha256(d).hexdigest() == f["SHA256"], "sha256 mismatch"
