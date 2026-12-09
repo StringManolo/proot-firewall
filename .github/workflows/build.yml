@@ -66,8 +66,8 @@ jobs:
           A="$(find talloc-root -name libtalloc.a | head -1)"
           H="$(find talloc-root -name talloc.h | head -1)"
           test -n "$A" && test -n "$H" || { echo "libtalloc.a / talloc.h not found in the package"; find talloc-root | head -50; exit 1; }
-          echo "TALLOC_LIB=$(dirname "$A")" >> "$GITHUB_ENV"
-          echo "TALLOC_INC=$(dirname "$H")" >> "$GITHUB_ENV"
+          echo "TALLOC_LIB=$(realpath "$(dirname "$A")")" >> "$GITHUB_ENV"
+          echo "TALLOC_INC=$(realpath "$(dirname "$H")")" >> "$GITHUB_ENV"
 
       - name: Build proot (static, NDK clang, API 24)
         run: |
