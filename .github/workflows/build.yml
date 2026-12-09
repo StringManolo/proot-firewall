@@ -1,0 +1,70 @@
+name: Build proot
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, triple: aarch64-linux-android,   termux: aarch64 }
+          - { arch: armv7,   triple: armv7a-linux-androideabi, termux: arm }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static libtalloc (Termux package, sha256-checked)
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config
+          python3 - <<'PY'
+          import hashlib, lzma, os, subprocess, urllib.request
+          R="https://packages.termux.dev/apt/termux-main"
+          A=os.environ.get("TERMUX_ARCH","${{ matrix.termux }}")
+          idx=lzma.decompress(urllib.request.urlopen(f"{R}/dists/stable/main/binary-{A}/Packages.xz").read()).decode()
+          blk=next(b for b in idx.split("\n\n") if b.startswith("Package: libtalloc-static\n"))
+          f=dict(l.split(": ",1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
+          d=urllib.request.urlopen(f"{R}/{f['Filename']}").read()
+          assert hashlib.sha256(d).hexdigest()==f["SHA256"], "sha256 mismatch"
+          open("talloc.deb","wb").write(d)
+          subprocess.check_call(["dpkg-deb","-x","talloc.deb","talloc-root"])
+          PY
+          T=$PWD/talloc-root/data/data/com.termux/files/usr
+          mkdir -p pc
+          printf 'Name: talloc\nDescription: talloc\nVersion: 2\nCflags: -I%s/include\nLibs: -L%s/lib -ltalloc\n' "$T" "$T" > pc/talloc.pc
+          ls "$T/lib"/libtalloc*
+
+      - name: Build proot (static, NDK clang, API 24)
+        run: |
+          set -e
+          BIN=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          CC=$BIN/${{ matrix.triple }}24-clang
+          sed -i 's/P_tmpdir/"\/tmp"/g' src/path/temp.c     # as in termux-packages
+          export PKG_CONFIG_PATH=$PWD/pc
+          make -C src V=1 \
+            CC=$CC LD=$CC STRIP=$BIN/llvm-strip OBJCOPY=$BIN/llvm-objcopy OBJDUMP=$BIN/llvm-objdump \
+            CPPFLAGS="-DARG_MAX=131072" LDFLAGS="-static"
+          $BIN/llvm-strip src/proot
+          mkdir -p out
+          cp src/proot out/proot-${{ matrix.arch }}
+          cp src/loader/loader out/proot-loader-${{ matrix.arch }}
+          file out/* || true
+
+      - uses: actions/upload-artifact@v4
+        with: { name: proot-${{ matrix.arch }}, path: out/ }
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - run: cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@v1
+        with: { files: out/* }
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
