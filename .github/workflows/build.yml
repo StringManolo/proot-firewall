@@ -88,7 +88,19 @@ jobs:
           export CC="$RUNNER_TEMP/cc"
           export STRIP=${{ matrix.binutils }}-strip OBJCOPY=${{ matrix.binutils }}-objcopy OBJDUMP=${{ matrix.binutils }}-objdump
           export CPPFLAGS="-DARG_MAX=131072 -I$TALLOC_INC"
-          export LDFLAGS="-static -L$TALLOC_LIB"
+          # libtalloc.a (recent Termux build) calls rep_memset_explicit from Samba's libreplace, which the static
+          # archive does not contain. Same semantics as memset_explicit: a memset the compiler may not optimize away.
+          cat > "$RUNNER_TEMP/rep.c" <<'C'
+          #include <stddef.h>
+          void rep_memset_explicit(void *d, int c, size_t len)
+          {
+              volatile unsigned char *p = d;
+              while (len--)
+                  *p++ = (unsigned char)c;
+          }
+          C
+          "$CC" -O2 -c "$RUNNER_TEMP/rep.c" -o "$RUNNER_TEMP/rep.o"
+          export LDFLAGS="-static -L$TALLOC_LIB $RUNNER_TEMP/rep.o"
 
           make -k -C src -j"$(nproc)" V=1 proot loader/loader
           ${{ matrix.binutils }}-strip src/proot src/loader/loader
