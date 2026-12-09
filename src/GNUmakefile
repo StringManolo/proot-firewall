@@ -63,6 +63,7 @@ OBJECTS += \
 	extension/extension.o	\
 	extension/ashmem_memfd/ashmem_memfd.o \
 	extension/kompat/kompat.o \
+	extension/firewall/firewall.o \
 	extension/fake_id0/chown.o \
 	extension/fake_id0/getsockopt.o \
 	extension/fake_id0/sendmsg.o \

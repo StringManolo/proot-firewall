@@ -307,6 +307,16 @@ static int handle_option_ashmem_memfd(Tracee *tracee, const Cli *cli UNUSED, con
 }
 #endif /* defined(__ANDROID__) || defined(__BIONIC__) */
 
+static int handle_option_firewall(Tracee *tracee, const Cli *cli UNUSED, const char *value)
+{
+	/* Fail closed: a firewall that could not be set up must not be silently skipped.  */
+	if (initialize_extension(tracee, firewall_callback, value) < 0) {
+		note(tracee, ERROR, USER, "--firewall=%s: invalid socket path", value);
+		return -1;
+	}
+	return 0;
+}
+
 static int handle_option_sysvipc(Tracee *tracee, const Cli *cli UNUSED, const char *value UNUSED)
 {
 	int status;

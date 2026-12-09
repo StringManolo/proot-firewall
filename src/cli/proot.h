@@ -64,6 +64,7 @@ static int handle_option_link2symlink(Tracee *tracee, const Cli *cli, const char
 #if defined(__ANDROID__) || defined(__BIONIC__)
 static int handle_option_ashmem_memfd(Tracee *tracee, const Cli *cli, const char *value);
 #endif /* defined(__ANDROID__) || defined(__BIONIC__) */
+static int handle_option_firewall(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_sysvipc(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_kill_on_exit(Tracee *tracee, const Cli *cli, const char *value);
 static int handle_option_L(Tracee *tracee, const Cli *cli, const char *value);
@@ -253,6 +254,19 @@ Copyright (C) 2015 STMicroelectronics, licensed under GPL v2 or later.",
 	  .detail = "\tHandles System V IPC syscalls (shmget, semget, msgget, etc.)\n\
 \tsyscalls inside proot. IPC is handled inside proot and launching 2 proot instances\n\
 \twill lead to 2 different IPC Namespaces",
+	},
+	{ .class = "Extension options",
+	  .arguments = {
+		{ .name = "--firewall", .separator = '=', .value = "socket" },
+		{ .name = NULL, .separator = '\0', .value = NULL } },
+	  .handler = handle_option_firewall,
+	  .description = "Ask the program listening on unix socket *socket* before every IP connect/send.",
+	  .detail = "\tBefore a program connects to, or sends a datagram to, an IPv4/IPv6\n\
+\taddress, one line describing the attempt is written to *socket* and the\n\
+\tprogram stays paused until the answer comes back: \"A\" to allow it, \"D\"\n\
+\t(or anything else, or no listener) to deny it with ECONNREFUSED.  While\n\
+\tan answer is pending every traced program is paused.  See\n\
+\textension/firewall/firewall.c for the protocol.",
 	},
 #if defined(__ANDROID__) || defined(__BIONIC__)
 	{ .class = "Extension options",
