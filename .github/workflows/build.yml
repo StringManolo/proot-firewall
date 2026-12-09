@@ -1,4 +1,5 @@
 name: Build proot
+
 on:
   push:
     tags: ['v*']
@@ -6,65 +7,105 @@ on:
 
 jobs:
   build:
+    name: Build ${{ matrix.arch }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: aarch64, triple: aarch64-linux-android,   termux: aarch64 }
-          - { arch: armv7,   triple: armv7a-linux-androideabi, termux: arm }
+          - arch: aarch64
+            triple: aarch64-linux-android
+            termux: aarch64
+            binutils: aarch64-linux-gnu
+          - arch: armv7
+            triple: armv7a-linux-androideabi
+            termux: arm
+            binutils: arm-linux-gnueabihf
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gawk binutils-${{ matrix.binutils }}
 
       - name: Static libtalloc (Termux package, sha256-checked)
+        env:
+          TERMUX_ARCH: ${{ matrix.termux }}
         run: |
           set -e
-          sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config
           python3 - <<'PY'
           import hashlib, lzma, os, subprocess, urllib.request
-          R="https://packages.termux.dev/apt/termux-main"
-          A=os.environ.get("TERMUX_ARCH","${{ matrix.termux }}")
-          idx=lzma.decompress(urllib.request.urlopen(f"{R}/dists/stable/main/binary-{A}/Packages.xz").read()).decode()
-          blk=next(b for b in idx.split("\n\n") if b.startswith("Package: libtalloc-static\n"))
-          f=dict(l.split(": ",1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
-          d=urllib.request.urlopen(f"{R}/{f['Filename']}").read()
-          assert hashlib.sha256(d).hexdigest()==f["SHA256"], "sha256 mismatch"
-          open("talloc.deb","wb").write(d)
-          subprocess.check_call(["dpkg-deb","-x","talloc.deb","talloc-root"])
+          R = "https://packages.termux.dev/apt/termux-main"
+          A = os.environ["TERMUX_ARCH"]
+          idx = lzma.decompress(urllib.request.urlopen(f"{R}/dists/stable/main/binary-{A}/Packages.xz").read()).decode()
+          blk = next(b for b in idx.split("\n\n") if b.startswith("Package: libtalloc-static\n"))
+          f = dict(l.split(": ", 1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
+          d = urllib.request.urlopen(f"{R}/{f['Filename']}").read()
+          assert hashlib.sha256(d).hexdigest() == f["SHA256"], "sha256 mismatch"
+          open("talloc.deb", "wb").write(d)
+          subprocess.check_call(["dpkg-deb", "-x", "talloc.deb", "talloc-root"])
           PY
-          T=$PWD/talloc-root/data/data/com.termux/files/usr
-          mkdir -p pc
-          printf 'Name: talloc\nDescription: talloc\nVersion: 2\nCflags: -I%s/include\nLibs: -L%s/lib -ltalloc\n' "$T" "$T" > pc/talloc.pc
-          ls "$T/lib"/libtalloc*
+          A="$(find talloc-root -name libtalloc.a | head -1)"
+          H="$(find talloc-root -name talloc.h | head -1)"
+          test -n "$A" && test -n "$H" || { echo "libtalloc.a / talloc.h not found in the package"; find talloc-root | head -50; exit 1; }
+          echo "TALLOC_LIB=$(dirname "$A")" >> "$GITHUB_ENV"
+          echo "TALLOC_INC=$(dirname "$H")" >> "$GITHUB_ENV"
 
       - name: Build proot (static, NDK clang, API 24)
         run: |
           set -e
-          BIN=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-          CC=$BIN/${{ matrix.triple }}24-clang
-          sed -i 's/P_tmpdir/"\/tmp"/g' src/path/temp.c     # as in termux-packages
-          export PKG_CONFIG_PATH=$PWD/pc
-          make -C src V=1 \
-            CC=$CC LD=$CC STRIP=$BIN/llvm-strip OBJCOPY=$BIN/llvm-objcopy OBJDUMP=$BIN/llvm-objdump \
-            CPPFLAGS="-DARG_MAX=131072" LDFLAGS="-static"
-          $BIN/llvm-strip src/proot
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # The makefile builds the 32-bit loader with "$(CC) -m32" on arm64. clang cannot do that for an aarch64
+          # target, so this wrapper turns -m32 into the armv7 clang (the loader is freestanding: no libc needed).
+          cat > "$RUNNER_TEMP/cc" <<WRAP
+          #!/usr/bin/env bash
+          a=(); m32=0
+          for x in "\$@"; do if [ "\$x" = -m32 ]; then m32=1; else a+=("\$x"); fi; done
+          if [ \$m32 = 1 ]; then exec "$NDK_BIN/armv7a-linux-androideabi24-clang" "\${a[@]}"; fi
+          exec "$NDK_BIN/${{ matrix.triple }}24-clang" "\${a[@]}"
+          WRAP
+          chmod +x "$RUNNER_TEMP/cc"
+
+          # The makefile only APPENDS to these (+=), so they must come from the environment, not from the make command line.
+          export CC="$RUNNER_TEMP/cc"
+          export STRIP=${{ matrix.binutils }}-strip OBJCOPY=${{ matrix.binutils }}-objcopy OBJDUMP=${{ matrix.binutils }}-objdump
+          export CPPFLAGS="-DARG_MAX=131072 -I$TALLOC_INC"
+          export LDFLAGS="-static -L$TALLOC_LIB"
+
+          make -C src -j"$(nproc)" V=1 proot loader/loader
+          ${{ matrix.binutils }}-strip src/proot src/loader/loader
           mkdir -p out
           cp src/proot out/proot-${{ matrix.arch }}
           cp src/loader/loader out/proot-loader-${{ matrix.arch }}
+          if [ -f src/loader/loader-m32 ]; then
+            ${{ matrix.binutils }}-strip src/loader/loader-m32
+            cp src/loader/loader-m32 out/proot-loader32-${{ matrix.arch }}
+          fi
           file out/* || true
+          ls -l out
 
       - uses: actions/upload-artifact@v4
-        with: { name: proot-${{ matrix.arch }}, path: out/ }
+        with:
+          name: proot-${{ matrix.arch }}
+          path: out/
 
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
-    permissions: { contents: write }
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: out, merge-multiple: true }
+        with:
+          path: out
+          merge-multiple: true
       - run: cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v1
-        with: { files: out/* }
-        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        with:
+          files: out/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
