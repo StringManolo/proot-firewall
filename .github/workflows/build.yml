@@ -50,15 +50,19 @@ jobs:
                   print(f"index{ext} failed: {e}")
           if idx is None:
               sys.exit("cannot fetch the Termux Packages index")
-          blk = next((b for b in idx.split("\n\n") if b.lstrip().startswith("Package: libtalloc-static\n")), None)
-          if blk is None:
-              sys.exit("libtalloc-static is not in the Termux index; check the exact package name")
-          f = dict(l.split(": ", 1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
-          d = urllib.request.urlopen(f"{R}/{f['Filename']}").read()
-          assert hashlib.sha256(d).hexdigest() == f["SHA256"], "sha256 mismatch"
-          open("talloc.deb", "wb").write(d)
-          subprocess.check_call(["dpkg-deb", "-x", "talloc.deb", "talloc-root"])
+          def pkginfo(name):
+              blk = next((b for b in idx.split("\n\n") if b.lstrip().startswith(f"Package: {name}\n")), None)
+              if blk is None:
+                  sys.exit(f"{name} is not in the Termux index")
+              return dict(l.split(": ", 1) for l in blk.splitlines() if ": " in l and not l.startswith(" "))
+          for name in ("libtalloc-static", "libtalloc"):   # the .a and the header (talloc.h ships in libtalloc)
+              f = pkginfo(name)
+              d = urllib.request.urlopen(f"{R}/{f['Filename']}").read()
+              assert hashlib.sha256(d).hexdigest() == f["SHA256"], f"sha256 mismatch for {name}"
+              open("talloc.deb", "wb").write(d)
+              subprocess.check_call(["dpkg-deb", "-x", "talloc.deb", "talloc-root"])
           PY
+          find talloc-root -name 'libtalloc.so*' -delete
           A="$(find talloc-root -name libtalloc.a | head -1)"
           H="$(find talloc-root -name talloc.h | head -1)"
           test -n "$A" && test -n "$H" || { echo "libtalloc.a / talloc.h not found in the package"; find talloc-root | head -50; exit 1; }
