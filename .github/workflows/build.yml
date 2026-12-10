@@ -114,6 +114,19 @@ jobs:
           file out/* || true
           ls -l out
 
+      - name: Build kyanite-firewall (client of the app's firewall command)
+        run: |
+          set -e
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/${{ matrix.triple }}24-clang" -Os -static -Wall -o out/kyanite-fw-${{ matrix.arch }} tools/kyanite-firewall.c
+          ${{ matrix.binutils }}-strip out/kyanite-fw-${{ matrix.arch }}
+          file out/kyanite-fw-${{ matrix.arch }} || true
+          ls -l out
+
+      - name: Unit tests (firewall extension and command client)
+        if: matrix.arch == 'aarch64'
+        run: sh tests/firewall/run.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: proot-${{ matrix.arch }}
