@@ -41,7 +41,20 @@
  *       ip       numeric address (IPv4-mapped IPv6 addresses stay as ::ffff:a.b.c.d)
  *       port     destination port
  *
- *   program -> proot:  A   (allow)   |   D   (deny)      anything else = deny
+ *   proot -> program, once per connection, before any request:  H <version>
+ *       the protocol version this PRoot speaks (2 = knows the R answer). A program that never receives it is talking to an
+ *       older PRoot and must not send R: an old PRoot reads any answer that is not A as a deny.
+ *
+ *   program -> proot (one line, fields separated by '\t'):
+ *       A <seq>                      allow
+ *       D <seq>                      deny (the syscall fails with ECONNREFUSED)
+ *       R <seq> <ip> <port>          allow, but connect to <ip>:<port> instead (a numeric address of the same family, or an IPv4
+ *                                    one for an IPv6 socket: it is sent as ::ffff:a.b.c.d); used to send DNS to the app's
+ *                                    resolver and traffic to its proxy.  Only connect() and sendto() can be redirected: for
+ *                                    sendmsg()/sendmmsg() an R is an allow.
+ *       a bare "A" or "D" (no <seq>) is accepted too; anything else = deny.
+ *   <seq> is the number of the request being answered.  It lets answers arrive out of order, which is what an asynchronous
+ *   decision maker needs; PRoot still waits for the answer of the request it sent.
  *
  * Only AF_INET and AF_INET6 destinations are reported; AF_UNIX and the like
  * are not network traffic.  sendto/sendmsg/sendmmsg without a destination
@@ -67,11 +80,13 @@
 #include "tracee/mem.h"
 #include "tracee/abi.h"
 #include "syscall/sysnum.h"
+#include "syscall/syscall.h"
 #include "cli/note.h"
 
 #define FW_MAX_FIELD	1024
 #define FW_MAX_VLEN	1024
 #define FW_DENY_ERRNO	ECONNREFUSED
+#define FW_HELLO	"H\t2\n"
 
 /* PRoot is a single process: the connection to the decision maker is shared
  * by all the tracees.  */
@@ -90,6 +105,8 @@ static const FilteredSysnum filtered_sysnums[] = {
 
 /* ------------------------------------------------------------------ I/O */
 
+static int fw_send_all(int fd, const char *buf, size_t len);
+
 static int fw_open(void)
 {
 	struct sockaddr_un sa;
@@ -106,6 +123,12 @@ static int fw_open(void)
 	strncpy(sa.sun_path, fw_path, sizeof(sa.sun_path) - 1);
 
 	if (connect(fd, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+
+	/* Say which protocol we speak (see the top of the file).  */
+	if (fw_send_all(fd, FW_HELLO, sizeof(FW_HELLO) - 1) < 0) {
 		close(fd);
 		return -1;
 	}
@@ -135,11 +158,53 @@ static int fw_send_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
-/* Wait (as long as it takes) for the answer line.  Returns 'A', 'D', or -1
- * on error / end of file.  */
-static int fw_read_answer(int fd)
+typedef struct {
+	int verdict;		/* 'A', 'D' or 'R' */
+	char ip[INET6_ADDRSTRLEN];
+	unsigned int port;
+} Answer;
+
+/* Parse one answer line for request @seq.  A wrong sequence number is a protocol error: deny.  */
+static Answer fw_parse_answer(const char *line, unsigned long seq)
 {
-	char line[64];
+	Answer a;
+	char buf[128];
+	char *f[5];
+	int n = 0;
+	char *p;
+
+	memset(&a, 0, sizeof(a));
+	a.verdict = 'D';
+
+	strncpy(buf, line, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (p = buf; n < 5; ) {
+		f[n++] = p;
+		p = strchr(p, '\t');
+		if (p == NULL)
+			break;
+		*p++ = '\0';
+	}
+
+	if (n >= 2 && strtoul(f[1], NULL, 10) != seq)
+		return a;
+	if (f[0][0] == 'A' && f[0][1] == '\0')
+		a.verdict = 'A';
+	else if (f[0][0] == 'R' && f[0][1] == '\0' && n == 4) {
+		char *end;
+		unsigned long port = strtoul(f[3], &end, 10);
+		if (*end == '\0' && port > 0 && port < 65536 && strlen(f[2]) < sizeof(a.ip)) {
+			strcpy(a.ip, f[2]);
+			a.port = (unsigned int) port;
+			a.verdict = 'R';
+		}
+	}
+	return a;
+}
+
+/* Wait (as long as it takes) for the answer line.  Returns 0 and the line, or -1 on error / end of file.  */
+static int fw_read_line(int fd, char *line, size_t max)
+{
 	size_t n = 0;
 
 	for (;;) {
@@ -154,20 +219,25 @@ static int fw_read_answer(int fd)
 			return -1;
 		if (c == '\n')
 			break;
-		if (n < sizeof(line))
+		if (n + 1 < max)
 			line[n++] = c;
 	}
-	return n > 0 ? (unsigned char) line[0] : 'D';
+	line[n] = '\0';
+	return 0;
 }
 
-/* Ask the decision maker; true = allowed.  One reconnection is attempted
- * because the connection can be stale (the app was restarted).  */
-static bool fw_ask(Tracee *tracee, const char *request, size_t len)
+/* Ask the decision maker.  One reconnection is attempted because the connection can be stale (the app was restarted).
+ * Anything that goes wrong is a deny.  */
+static Answer fw_ask(Tracee *tracee, const char *request, size_t len, unsigned long seq)
 {
+	Answer denied;
 	int attempt;
 
+	memset(&denied, 0, sizeof(denied));
+	denied.verdict = 'D';
+
 	for (attempt = 0; attempt < 2; attempt++) {
-		int answer;
+		char line[128];
 
 		if (fw_fd < 0) {
 			fw_fd = fw_open();
@@ -175,11 +245,8 @@ static bool fw_ask(Tracee *tracee, const char *request, size_t len)
 				continue;
 		}
 
-		if (fw_send_all(fw_fd, request, len) == 0) {
-			answer = fw_read_answer(fw_fd);
-			if (answer >= 0)
-				return answer == 'A';
-		}
+		if (fw_send_all(fw_fd, request, len) == 0 && fw_read_line(fw_fd, line, sizeof(line)) == 0)
+			return fw_parse_answer(line, seq);
 		fw_close();
 	}
 
@@ -188,7 +255,7 @@ static bool fw_ask(Tracee *tracee, const char *request, size_t len)
 		note(tracee, WARNING, USER,
 			"firewall: can't reach %s, denying network access", fw_path);
 	}
-	return false;
+	return denied;
 }
 
 /* --------------------------------------------------------------- request */
@@ -243,10 +310,64 @@ static size_t fw_read_cmdline(pid_t pid, char *buf, size_t max)
 	return (size_t) n;
 }
 
-/* Build the request for one destination and wait for the verdict.  Returns
- * 0 (allow) or -FW_DENY_ERRNO.  */
-static int fw_check(Tracee *tracee, const char *op, word_t address, word_t length)
+/* Make the tracee's syscall use another destination: a sockaddr of the same family as the original one pointing to
+ * @ip:@port, stored in the tracee's memory and put in the address argument @addr_reg (length in @len_reg).  Returns 0, or
+ * -FW_DENY_ERRNO when this cannot be done (fail closed).  */
+static int fw_redirect(Tracee *tracee, int family, const Answer *a, Reg addr_reg, Reg len_reg)
 {
+	struct sockaddr_in in4;
+	struct sockaddr_in6 in6;
+	const void *data;
+	size_t size;
+	unsigned char v4[4];
+	int status;
+
+	if (inet_pton(AF_INET, a->ip, v4) == 1) {
+		if (family == 4) {
+			memset(&in4, 0, sizeof(in4));
+			in4.sin_family = AF_INET;
+			in4.sin_port = htons((uint16_t) a->port);
+			memcpy(&in4.sin_addr, v4, 4);
+			data = &in4;
+			size = sizeof(in4);
+		}
+		else {
+			/* an IPv6 socket reaches an IPv4 address as ::ffff:a.b.c.d */
+			memset(&in6, 0, sizeof(in6));
+			in6.sin6_family = AF_INET6;
+			in6.sin6_port = htons((uint16_t) a->port);
+			in6.sin6_addr.s6_addr[10] = 0xff;
+			in6.sin6_addr.s6_addr[11] = 0xff;
+			memcpy(&in6.sin6_addr.s6_addr[12], v4, 4);
+			data = &in6;
+			size = sizeof(in6);
+		}
+	}
+	else if (family == 6 && inet_pton(AF_INET6, a->ip, &in6.sin6_addr) == 1) {
+		struct in6_addr addr = in6.sin6_addr;
+		memset(&in6, 0, sizeof(in6));
+		in6.sin6_family = AF_INET6;
+		in6.sin6_port = htons((uint16_t) a->port);
+		in6.sin6_addr = addr;
+		data = &in6;
+		size = sizeof(in6);
+	}
+	else
+		return -FW_DENY_ERRNO;
+
+	status = set_sysarg_data(tracee, data, size, addr_reg);
+	if (status < 0)
+		return -FW_DENY_ERRNO;
+	poke_reg(tracee, len_reg, size);
+	return 0;
+}
+
+/* Build the request for one destination and wait for the verdict.  Returns 0 (allow, possibly redirected: only if
+ * @addr_reg != SYSARG_NUM, i.e. the address is in a register we can replace) or -FW_DENY_ERRNO.  */
+static int fw_check(Tracee *tracee, const char *op, word_t address, word_t length, Reg addr_reg, Reg len_reg)
+{
+	Answer answer;
+	unsigned long seq;
 	struct sockaddr_storage ss;
 	char ip[INET6_ADDRSTRLEN];
 	char cmdline[FW_MAX_FIELD];
@@ -283,15 +404,21 @@ static int fw_check(Tracee *tracee, const char *op, word_t address, word_t lengt
 	exe = tracee->exe != NULL ? tracee->exe : "?";
 	cmdline_len = fw_read_cmdline(tracee->pid, cmdline, sizeof(cmdline));
 
+	seq = ++fw_seq;
 	pos = (size_t) snprintf(request, sizeof(request), "Q\t%lu\t%s\t%d\t",
-				++fw_seq, op, (int) tracee->pid);
+				seq, op, (int) tracee->pid);
 	pos = fw_escape(request, sizeof(request), pos, exe, strlen(exe));
 	request[pos++] = '\t';
 	pos = fw_escape(request, sizeof(request), pos, cmdline, cmdline_len);
 	pos += (size_t) snprintf(request + pos, sizeof(request) - pos, "\t%d\t%s\t%u\n",
 				family, ip, port);
 
-	return fw_ask(tracee, request, pos) ? 0 : -FW_DENY_ERRNO;
+	answer = fw_ask(tracee, request, pos, seq);
+	if (answer.verdict == 'D')
+		return -FW_DENY_ERRNO;
+	if (answer.verdict == 'R' && addr_reg != SYSARG_NUM)
+		return fw_redirect(tracee, family, &answer, addr_reg, len_reg);
+	return 0;
 }
 
 /* ------------------------------------------------------------- msghdr(s) */
@@ -320,7 +447,7 @@ static int fw_check_msghdr(Tracee *tracee, const char *op, word_t msghdr)
 	if (read_data(tracee, buf, msghdr, 2 * w) < 0)
 		return 0;
 	memcpy(&namelen, buf + w, sizeof(namelen));
-	return fw_check(tracee, op, fw_get_word(tracee, buf), namelen);
+	return fw_check(tracee, op, fw_get_word(tracee, buf), namelen, SYSARG_NUM, SYSARG_NUM);
 }
 
 /* ------------------------------------------------------------- callback */
@@ -349,12 +476,14 @@ int firewall_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		case PR_connect:
 			return fw_check(tracee, "connect",
 					peek_reg(tracee, CURRENT, SYSARG_2),
-					(word_t) (uint32_t) peek_reg(tracee, CURRENT, SYSARG_3));
+					(word_t) (uint32_t) peek_reg(tracee, CURRENT, SYSARG_3),
+					SYSARG_2, SYSARG_3);
 
 		case PR_sendto:
 			return fw_check(tracee, "sendto",
 					peek_reg(tracee, CURRENT, SYSARG_5),
-					(word_t) (uint32_t) peek_reg(tracee, CURRENT, SYSARG_6));
+					(word_t) (uint32_t) peek_reg(tracee, CURRENT, SYSARG_6),
+					SYSARG_5, SYSARG_6);
 
 		case PR_sendmsg:
 			return fw_check_msghdr(tracee, "sendmsg",

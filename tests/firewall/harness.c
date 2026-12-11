@@ -12,6 +12,7 @@
 #include "tracee/reg.h"
 #include "syscall/sysnum.h"
 #include "cli/note.h"
+#include "syscall/syscall.h"
 
 static Tracee g_tracee;
 static word_t g_regs[8];
@@ -25,6 +26,23 @@ int talloc_free(void *p) { (void)p; return 0; }
 Sysnum get_sysnum(const Tracee *t, RegVersion v) { (void)t; (void)v; return g_sysnum; }
 word_t peek_reg(const Tracee *t, RegVersion v, Reg r) { (void)t; (void)v; return g_regs[r]; }
 int read_data(const Tracee *t, void *dest, word_t src, word_t size) { (void)t; if (src == 1) return -EFAULT; memcpy(dest, (void *)src, size); return 0; }
+static const char *regname(Reg r)
+{
+	switch (r) { case SYSARG_1: return "SYSARG_1"; case SYSARG_2: return "SYSARG_2"; case SYSARG_3: return "SYSARG_3";
+		case SYSARG_4: return "SYSARG_4"; case SYSARG_5: return "SYSARG_5"; case SYSARG_6: return "SYSARG_6"; default: return "OTHER"; }
+}
+int set_sysarg_data(Tracee *t, const void *p, word_t size, Reg reg)
+{
+	(void)t;
+	const struct sockaddr *sa = p;
+	char ip[64] = "?"; unsigned port = 0;
+	if (sa->sa_family == AF_INET) { const struct sockaddr_in *a = p; inet_ntop(AF_INET, &a->sin_addr, ip, sizeof ip); port = ntohs(a->sin_port); }
+	else if (sa->sa_family == AF_INET6) { const struct sockaddr_in6 *a = p; inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof ip); port = ntohs(a->sin6_port); }
+	printf("REWRITE reg=%s size=%lu fam=%d ip=%s port=%u\n", regname(reg), (unsigned long)size, sa->sa_family, ip, port);
+	g_regs[reg] = (word_t)0xdead;      /* the register now points to the new data */
+	return 0;
+}
+void poke_reg(Tracee *t, Reg reg, word_t value) { (void)t; printf("POKE reg=%s value=%lu\n", regname(reg), (unsigned long)value); }
 void note(const Tracee *t, Severity s, Origin o, const char *m, ...) { (void)t;(void)s;(void)o; va_list a; va_start(a, m); fprintf(stderr, "NOTE: "); vfprintf(stderr, m, a); fprintf(stderr, "\n"); va_end(a); }
 
 static Extension ext;
@@ -75,6 +93,17 @@ int main(int argc, char **argv)
 	run("after_unknown_answer", PR_connect, 3, (word_t)&a, sizeof a, 0, 0);   /* server answers X */
 	run("after_server_drop", PR_connect, 3, (word_t)&a, sizeof a, 0, 0);       /* server closes after replying: next one must reconnect */
 	run("after_server_drop2", PR_connect, 3, (word_t)&a, sizeof a, 0, 0);
+	/* redirects (verdict R) */
+	struct sockaddr_in d8 = v4("8.8.8.8", 53), d9 = v4("9.9.9.9", 53), d5 = v4("5.5.5.5", 80), d6 = v4("6.6.6.6", 80);
+	struct sockaddr_in6 v6dns = {0}; v6dns.sin6_family = AF_INET6; v6dns.sin6_port = htons(53); inet_pton(AF_INET6, "2001:db8::53", &v6dns.sin6_addr);
+	run("redir_v4", PR_connect, 3, (word_t)&d8, sizeof d8, 0, 0);
+	run("redir_v6_gets_mapped_v4", PR_connect, 3, (word_t)&v6dns, sizeof v6dns, 0, 0);
+	run("redir_v4_to_v6_denied", PR_connect, 3, (word_t)&d9, sizeof d9, 0, 0);
+	run("redir_sendto", PR_sendto, 3, 0, 0, (word_t)&d8, sizeof d8);
+	word_t hdrd[7] = {0}; hdrd[0] = (word_t)&d8; ((uint32_t *)&hdrd[1])[0] = sizeof d8;
+	run("redir_sendmsg_is_allow", PR_sendmsg, 3, (word_t)hdrd, 0, 0, 0);
+	run("legacy_bare_A", PR_connect, 3, (word_t)&d5, sizeof d5, 0, 0);
+	run("wrong_seq_denied", PR_connect, 3, (word_t)&d6, sizeof d6, 0, 0);
 	printf("READY_FOR_KILL\n"); fflush(stdout);
 	char buf[4]; if (fgets(buf, sizeof buf, stdin) == NULL) return 1;       /* wait for the test to remove the server */
 	run("server_gone", PR_connect, 3, (word_t)&a, sizeof a, 0, 0);
