@@ -26,6 +26,7 @@ int talloc_free(void *p) { (void)p; return 0; }
 Sysnum get_sysnum(const Tracee *t, RegVersion v) { (void)t; (void)v; return g_sysnum; }
 word_t peek_reg(const Tracee *t, RegVersion v, Reg r) { (void)t; (void)v; return g_regs[r]; }
 int read_data(const Tracee *t, void *dest, word_t src, word_t size) { (void)t; if (src == 1) return -EFAULT; memcpy(dest, (void *)src, size); return 0; }
+int write_data(const Tracee *t, word_t dest, const void *src, word_t size) { (void)t; memcpy((void *)dest, src, size); return 0; }
 static const char *regname(Reg r)
 {
 	switch (r) { case SYSARG_1: return "SYSARG_1"; case SYSARG_2: return "SYSARG_2"; case SYSARG_3: return "SYSARG_3";
