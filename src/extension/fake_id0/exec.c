@@ -42,18 +42,28 @@ int handle_exec_enter_end(Tracee *tracee, Reg filename_sysarg, Config *config)
 	if((perms & 1) != 1) 
 		return -EACCES;
 
-	/* If the setuid or setgid bits are on, change config accordingly. */
+	/* If the setuid or setgid bits are on, change config accordingly.
+	 *
+	 * Like the kernel does, only the effective and saved ids (and the
+	 * filesystem id, which follows the effective one) become the owner
+	 * of the file.  The real ids are left alone: programs such as su(1)
+	 * and sudo(8) rely on getuid() still naming the user who ran them,
+	 * and setting it to 0 made them believe that their caller was root.
+	 */
 	read_meta_file(meta_path, &mode, &uid, &gid, config);
 	if ((mode & S_ISUID) != 0) {
-		config->ruid = 0;
-		config->euid = 0;
-		config->suid = 0;
+		config->euid  = uid;
+		config->suid  = uid;
+		config->fsuid = uid;
+		/* A setuid-root binary holds the (fake) CAP_SETUID.  */
+		if (uid == 0)
+			config->caps_active = true;
 	}
 
 	if ((mode & S_ISGID) != 0) {
-		config->rgid = 0;
-		config->egid = 0;
-		config->sgid = 0;
+		config->egid  = gid;
+		config->sgid  = gid;
+		config->fsgid = gid;
 	}
 
 	/** TODO Add logic to determine interpreter being used, and check
