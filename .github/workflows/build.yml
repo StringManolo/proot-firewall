@@ -69,7 +69,7 @@ jobs:
           echo "TALLOC_LIB=$(realpath "$(dirname "$A")")" >> "$GITHUB_ENV"
           echo "TALLOC_INC=$(realpath "$(dirname "$H")")" >> "$GITHUB_ENV"
 
-      - name: Build proot (static, NDK clang, API 24)
+      - name: Build proot (dynamic, device libc, NDK clang, API 24)
         run: |
           set -e
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -100,7 +100,11 @@ jobs:
           }
           C
           "$CC" -O2 -c "$RUNNER_TEMP/rep.c" -o "$RUNNER_TEMP/rep.o"
-          export LDFLAGS="-static -L$TALLOC_LIB $RUNNER_TEMP/rep.o"
+          # NOT -static: a static NDK binary carries its own bionic, which aborts at startup on kernels without
+          # MADV_WIPEONFORK (< 4.14, still common on Android phones). Dynamic uses the libc of the device itself,
+          # like Termux does. libtalloc stays static (its .so was deleted above), so there is no extra .so to ship.
+          # -z text turns a non-PIC libtalloc.a (text relocations in a PIE) into a link error instead of a broken binary.
+          export LDFLAGS="-L$TALLOC_LIB $RUNNER_TEMP/rep.o -Wl,-z,text"
 
           make -k -C src -j"$(nproc)" V=1 proot loader/loader
           ${{ matrix.binutils }}-strip src/proot src/loader/loader
@@ -118,10 +122,17 @@ jobs:
         run: |
           set -e
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$NDK_BIN/${{ matrix.triple }}24-clang" -Os -static -Wall -o out/kyanite-fw-${{ matrix.arch }} tools/kyanite-firewall.c
+          "$NDK_BIN/${{ matrix.triple }}24-clang" -Os -Wall -Wl,-z,text -o out/kyanite-fw-${{ matrix.arch }} tools/kyanite-firewall.c
           ${{ matrix.binutils }}-strip out/kyanite-fw-${{ matrix.arch }}
           file out/kyanite-fw-${{ matrix.arch }} || true
           ls -l out
+
+      - name: Gate - binaries must be dynamic and use only the system libc
+        run: |
+          set -e
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$NDK_BIN/llvm-readelf" sh tools/check-dynamic-bionic.sh \
+            out/proot-${{ matrix.arch }} out/kyanite-fw-${{ matrix.arch }}
 
       - name: Unit tests (firewall extension and command client)
         if: matrix.arch == 'aarch64'
